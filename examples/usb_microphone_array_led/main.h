@@ -1,6 +1,8 @@
 #ifndef MAIN__H
 #define MAIN__H
 
+#include <stdint.h>
+
 //-------------------------
 // I2s defines
 //-------------------------

@@ -41,8 +41,10 @@
 
 #include "pico/microphone_array_i2s.h"
 #include "pico/volume_ctrl.h"
+#include "pico/stdio_uart.h"
 
 #include "bsp/board_api.h"
+#include "hardware/uart.h"
 #include "tusb.h"
 #include "tusb_config.h"
 
@@ -86,6 +88,8 @@ uint32_t i2s_dummy_buffer[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX*CFG_TUD_AUDIO_FUNC_
 
 void led_blinking_task(void);
 void audio_task(void);
+void log_task(void);
+static void init_logging_uart(void);
 
 //-------------------------
 // callback functions
@@ -102,6 +106,47 @@ uint32_t i2s_to_usb_32b_sample_convert(uint32_t sample, uint32_t volume_db);
 
 // Pointer to I2S handler
 microphone_array_i2s_obj_t* i2s0 = NULL;
+static uint32_t tx_pre_load_count = 0;
+static uint32_t tx_post_load_count = 0;
+
+static void log_i2s_pin_layout(void) {
+  const uint actual_bclk = PIN_SCK;
+  const uint actual_ws = PIN_SCK + 1;
+  const uint actual_sd0 = PIN_SD0;
+  const uint actual_sd1 = PIN_SD0 + 1;
+  const uint actual_sd2 = PIN_SD0 + 2;
+  const uint actual_sd3 = PIN_SD0 + 3;
+
+  printf("[i2s] driver pins bclk=%u ws=%u sd={%u,%u,%u,%u}\n",
+         actual_bclk, actual_ws, actual_sd0, actual_sd1, actual_sd2, actual_sd3);
+
+  if (PIN_WS != (PIN_SCK + 1) ||
+      PIN_SD1 != (PIN_SD0 + 1) ||
+      PIN_SD2 != (PIN_SD0 + 2) ||
+      PIN_SD3 != (PIN_SD0 + 3)) {
+    printf("[i2s] warning configured pins are non-contiguous; current driver ignores PIN_WS/PIN_SD1..3 overrides\n");
+    printf("[i2s] warning requested ws=%u sd={%u,%u,%u,%u}\n",
+           PIN_WS, PIN_SD0, PIN_SD1, PIN_SD2, PIN_SD3);
+  }
+}
+
+static void init_microphone_settings(void) {
+  memset(&microphone_settings, 0, sizeof(microphone_settings));
+
+  microphone_settings.sample_rate = AUDIO_SAMPLE_RATE;
+  microphone_settings.resolution = BPS;
+  microphone_settings.blink_interval_ms = BLINK_NOT_MOUNTED;
+
+  for (int i = 0; i < (CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX + 1); i++) {
+    microphone_settings.mute[i] = false;
+    microphone_settings.volume[i] = DEFAULT_VOLUME;
+    microphone_settings.volume_db[i] = vol_to_db_convert(false, DEFAULT_VOLUME);
+  }
+
+  for (int i = 0; i < CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX; i++) {
+    microphone_settings.volume_mul_db[i] = microphone_settings.volume_db[0] * microphone_settings.volume_db[i + 1];
+  }
+}
 
 void refresh_i2s_connections()
 {
@@ -109,6 +154,8 @@ void refresh_i2s_connections()
   // microphone_settings.samples_in_i2s_frame_max = (microphone_settings.sample_rate+999)/1000;
 
   i2s0 = create_microphone_array_i2s(0, PIN_SCK, PIN_SD0, BPS, SIZEOF_DMA_BUFFER_IN_BYTES, RATE);
+  printf("[i2s] init rate=%u bits=%u sck=%u sd0=%u result=%s\n",
+         RATE, BPS, PIN_SCK, PIN_SD0, i2s0 ? "ok" : "failed");
 }
 
 /*------------- MAIN -------------*/
@@ -117,15 +164,20 @@ int main(void) {
   stdio_init_all();
 
   board_init();
+  init_logging_uart();
+  printf("[boot] usb_microphone_array start\n");
+  printf("[boot] uart=uart1 baud=%u tx=%u rx=%u\n", LOG_UART_BAUD_RATE, LOG_UART_TX_PIN, LOG_UART_RX_PIN);
+  log_i2s_pin_layout();
 
   // init device stack on configured roothub port
-  tusb_rhport_init_t dev_init = {
-      .role = TUSB_ROLE_DEVICE,
-      .speed = TUSB_SPEED_AUTO};
-  tusb_init(BOARD_TUD_RHPORT, &dev_init);
+  tud_init(BOARD_TUD_RHPORT);
+  printf("[usb] tinyusb initialized on rhport=%u\n", BOARD_TUD_RHPORT);
 
-  board_init_after_tusb();
+  if (board_init_after_tusb) {
+    board_init_after_tusb();
+  }
 
+  init_microphone_settings();
   refresh_i2s_connections();
 
   // Init values
@@ -137,11 +189,17 @@ int main(void) {
   sampleFreqRng.subrange[0].bMax = AUDIO_SAMPLE_RATE;
   sampleFreqRng.subrange[0].bRes = 0;
 
+  printf("[audio] defaults sample_rate=%lu resolution=%u master_db=%lu\n",
+         (unsigned long) microphone_settings.sample_rate,
+         microphone_settings.resolution,
+         (unsigned long) microphone_settings.volume_db[0]);
+
 
   while (1) {
     tud_task();// tinyusb device task
     led_blinking_task();
     audio_task();
+    log_task();
   }
 }
 
@@ -152,11 +210,13 @@ int main(void) {
 // Invoked when device is mounted
 void tud_mount_cb(void) {
   usb_microphone_current_status_set_handler(BLINK_MOUNTED);
+  printf("[usb] mounted\n");
 }
 
 // Invoked when device is unmounted
 void tud_umount_cb(void) {
   usb_microphone_current_status_set_handler(BLINK_NOT_MOUNTED);
+  printf("[usb] unmounted\n");
 }
 
 // Invoked when usb bus is suspended
@@ -165,11 +225,13 @@ void tud_umount_cb(void) {
 void tud_suspend_cb(bool remote_wakeup_en) {
   (void) remote_wakeup_en;
   usb_microphone_current_status_set_handler(BLINK_SUSPENDED);
+  printf("[usb] suspended remote_wakeup=%u\n", remote_wakeup_en ? 1 : 0);
 }
 
 // Invoked when usb bus is resumed
 void tud_resume_cb(void) {
   usb_microphone_current_status_set_handler(tud_mounted() ? BLINK_MOUNTED : BLINK_NOT_MOUNTED);
+  printf("[usb] resumed mounted=%u\n", tud_mounted() ? 1 : 0);
 }
 
 //--------------------------------------------------------------------+
@@ -180,6 +242,35 @@ void tud_resume_cb(void) {
 // We assume that the audio data is read from an I2S buffer.
 // In a real application, this would be replaced with actual I2S receive callback.
 void audio_task(void) {
+}
+
+void log_task(void) {
+  static uint32_t last_log_ms = 0;
+  uint32_t now = board_millis();
+
+  if (now - last_log_ms < 5000) {
+    return;
+  }
+
+  last_log_ms = now;
+  printf("[stat] ms=%lu mounted=%u audio=%u suspended=%u sample_rate=%lu usb_req_rate=%lu blink=%lu i2s=%s tx_pre=%lu tx_post=%lu\n",
+         (unsigned long) now,
+         tud_mounted() ? 1 : 0,
+         tud_audio_mounted() ? 1 : 0,
+         tud_suspended() ? 1 : 0,
+         (unsigned long) microphone_settings.sample_rate,
+         (unsigned long) sampFreq,
+         (unsigned long) microphone_settings.blink_interval_ms,
+         i2s0 ? "ok" : "null",
+         (unsigned long) tx_pre_load_count,
+         (unsigned long) tx_post_load_count);
+}
+
+static void init_logging_uart(void) {
+  uart_init(LOG_UART, LOG_UART_BAUD_RATE);
+  gpio_set_function(LOG_UART_TX_PIN, GPIO_FUNC_UART);
+  gpio_set_function(LOG_UART_RX_PIN, GPIO_FUNC_UART);
+  stdio_uart_init_full(LOG_UART, LOG_UART_BAUD_RATE, LOG_UART_TX_PIN, LOG_UART_RX_PIN);
 }
 
 //--------------------------------------------------------------------+
@@ -429,6 +520,12 @@ bool tud_audio_tx_done_pre_load_cb(uint8_t rhport, uint8_t itf, uint8_t ep_in, u
   (void) ep_in;
   (void) cur_alt_setting;
 
+  tx_pre_load_count++;
+  if (tx_pre_load_count <= 8 || (tx_pre_load_count % 1000) == 0) {
+    printf("[audio] tx_pre #%lu itf=%u ep=0x%02x alt=%u\n",
+           (unsigned long) tx_pre_load_count, itf, ep_in, cur_alt_setting);
+  }
+
   on_usb_microphone_tx_pre_load(rhport, itf, ep_in, cur_alt_setting);
 
   return true;
@@ -442,8 +539,30 @@ bool tud_audio_tx_done_post_load_cb(uint8_t rhport, uint16_t n_bytes_copied, uin
   (void) ep_in;
   (void) cur_alt_setting;
 
+  tx_post_load_count++;
+  if (tx_post_load_count <= 8 || (tx_post_load_count % 1000) == 0) {
+    printf("[audio] tx_post #%lu itf=%u ep=0x%02x alt=%u bytes=%u\n",
+           (unsigned long) tx_post_load_count, itf, ep_in, cur_alt_setting, n_bytes_copied);
+  }
+
   on_usb_microphone_tx_post_load(rhport, n_bytes_copied, itf, ep_in, cur_alt_setting);
 
+  return true;
+}
+
+bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_request)
+{
+  uint8_t itf = TU_U16_LOW(p_request->wIndex);
+  uint8_t alt = TU_U16_LOW(p_request->wValue);
+  printf("[audio] set_itf rhport=%u itf=%u alt=%u\n", rhport, itf, alt);
+  return true;
+}
+
+bool tud_audio_set_itf_close_EP_cb(uint8_t rhport, tusb_control_request_t const *p_request)
+{
+  uint8_t itf = TU_U16_LOW(p_request->wIndex);
+  uint8_t alt = TU_U16_LOW(p_request->wValue);
+  printf("[audio] close_ep rhport=%u itf=%u alt=%u\n", rhport, itf, alt);
   return true;
 }
 
@@ -476,6 +595,8 @@ void usb_microphone_mute_handler(int8_t bChannelNumber, int8_t mute_in)
   }
 
   microphone_settings.status_updated = true;
+  printf("[audio] mute ch=%d value=%d volume_db=%lu\n",
+         bChannelNumber, mute_in, (unsigned long) microphone_settings.volume_db[bChannelNumber]);
 }
 
 void usb_microphone_volume_handler(int8_t bChannelNumber, int16_t volume_in)
@@ -497,6 +618,11 @@ void usb_microphone_volume_handler(int8_t bChannelNumber, int16_t volume_in)
   }
 
   microphone_settings.status_updated = true;
+  printf("[audio] volume ch=%d raw=%d applied=%d volume_db=%lu\n",
+         bChannelNumber,
+         volume_in,
+         microphone_settings.volume[bChannelNumber],
+         (unsigned long) microphone_settings.volume_db[bChannelNumber]);
 }
 
 void usb_microphone_current_sample_rate_handler(uint32_t current_sample_rate_in)
@@ -504,6 +630,7 @@ void usb_microphone_current_sample_rate_handler(uint32_t current_sample_rate_in)
   microphone_settings.sample_rate = current_sample_rate_in;
   refresh_i2s_connections();
   microphone_settings.status_updated = true;
+  printf("[audio] sample_rate=%lu\n", (unsigned long) current_sample_rate_in);
 }
 
 void usb_microphone_current_resolution_handler(uint8_t current_resolution_in)
@@ -511,12 +638,14 @@ void usb_microphone_current_resolution_handler(uint8_t current_resolution_in)
   microphone_settings.resolution = current_resolution_in;
   refresh_i2s_connections();
   microphone_settings.status_updated = true;
+  printf("[audio] resolution=%u\n", current_resolution_in);
 }
 
 void usb_microphone_current_status_set_handler(uint32_t blink_interval_ms_in)
 {
   microphone_settings.blink_interval_ms = blink_interval_ms_in;
   microphone_settings.status_updated = true;
+  printf("[status] blink_interval_ms=%lu\n", (unsigned long) blink_interval_ms_in);
 }
 
 void on_usb_microphone_tx_pre_load(uint8_t rhport, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting)
@@ -549,24 +678,24 @@ void on_usb_microphone_tx_post_load(uint8_t rhport, uint16_t n_bytes_copied, uin
       for(uint32_t i = 0; i < num_of_frames_read; i++){
         i2s_audio_sample sample = decode_sample(&(sample_ptr[i]));
         i2s_dummy_buffer[0][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[0]), microphone_settings.volume_mul_db[0]); // TODO: check this value
-        i2s_dummy_buffer[0][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_l[1]), microphone_settings.volume_mul_db[1]); // TODO: check this value
-        i2s_dummy_buffer[1][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[2]), microphone_settings.volume_mul_db[2]); // TODO: check this value
-        i2s_dummy_buffer[1][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_l[3]), microphone_settings.volume_mul_db[3]); // TODO: check this value
-        i2s_dummy_buffer[2][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_r[0]), microphone_settings.volume_mul_db[4]); // TODO: check this value
-        i2s_dummy_buffer[2][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[1]), microphone_settings.volume_mul_db[5]); // TODO: check this value
-        i2s_dummy_buffer[3][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_r[2]), microphone_settings.volume_mul_db[6]); // TODO: check this value
+        i2s_dummy_buffer[0][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[0]), microphone_settings.volume_mul_db[1]); // TODO: check this value
+        i2s_dummy_buffer[1][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[1]), microphone_settings.volume_mul_db[2]); // TODO: check this value
+        i2s_dummy_buffer[1][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[1]), microphone_settings.volume_mul_db[3]); // TODO: check this value
+        i2s_dummy_buffer[2][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[2]), microphone_settings.volume_mul_db[4]); // TODO: check this value
+        i2s_dummy_buffer[2][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[2]), microphone_settings.volume_mul_db[5]); // TODO: check this value
+        i2s_dummy_buffer[3][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[3]), microphone_settings.volume_mul_db[6]); // TODO: check this value
         i2s_dummy_buffer[3][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[3]), microphone_settings.volume_mul_db[7]); // TODO: check this value
       }
 #else 
       for(uint32_t i = 0; i < num_of_frames_read; i++){
         i2s_audio_sample sample = decode_sample(&(sample_ptr[i]));
         i2s_dummy_buffer[i*8+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[0]), microphone_settings.volume_mul_db[0]); // TODO: check this value
-        i2s_dummy_buffer[i*8+1] = i2s_to_usb_32b_sample_convert((sample.sample_l[1]), microphone_settings.volume_mul_db[1]); // TODO: check this value
-        i2s_dummy_buffer[i*8+2] = i2s_to_usb_32b_sample_convert((sample.sample_l[2]), microphone_settings.volume_mul_db[2]); // TODO: check this value
-        i2s_dummy_buffer[i*8+3] = i2s_to_usb_32b_sample_convert((sample.sample_l[3]), microphone_settings.volume_mul_db[3]); // TODO: check this value
-        i2s_dummy_buffer[i*8+4] = i2s_to_usb_32b_sample_convert((sample.sample_r[0]), microphone_settings.volume_mul_db[4]); // TODO: check this value
-        i2s_dummy_buffer[i*8+5] = i2s_to_usb_32b_sample_convert((sample.sample_r[1]), microphone_settings.volume_mul_db[5]); // TODO: check this value
-        i2s_dummy_buffer[i*8+6] = i2s_to_usb_32b_sample_convert((sample.sample_r[2]), microphone_settings.volume_mul_db[6]); // TODO: check this value
+        i2s_dummy_buffer[i*8+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[0]), microphone_settings.volume_mul_db[1]); // TODO: check this value
+        i2s_dummy_buffer[i*8+2] = i2s_to_usb_32b_sample_convert((sample.sample_l[1]), microphone_settings.volume_mul_db[2]); // TODO: check this value
+        i2s_dummy_buffer[i*8+3] = i2s_to_usb_32b_sample_convert((sample.sample_r[1]), microphone_settings.volume_mul_db[3]); // TODO: check this value
+        i2s_dummy_buffer[i*8+4] = i2s_to_usb_32b_sample_convert((sample.sample_l[2]), microphone_settings.volume_mul_db[4]); // TODO: check this value
+        i2s_dummy_buffer[i*8+5] = i2s_to_usb_32b_sample_convert((sample.sample_r[2]), microphone_settings.volume_mul_db[5]); // TODO: check this value
+        i2s_dummy_buffer[i*8+6] = i2s_to_usb_32b_sample_convert((sample.sample_l[3]), microphone_settings.volume_mul_db[6]); // TODO: check this value
         i2s_dummy_buffer[i*8+7] = i2s_to_usb_32b_sample_convert((sample.sample_r[3]), microphone_settings.volume_mul_db[7]); // TODO: check this value
       }
 #endif

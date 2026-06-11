@@ -1,4 +1,5 @@
 #include "pico/microphone_array_i2s.h"
+#include "pico/stdio.h"
 
 STATIC microphone_array_i2s_obj_t* microphone_array_i2s_obj[MAX_I2S_RP2] = {NULL, NULL};
 

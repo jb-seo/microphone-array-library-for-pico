@@ -1,6 +1,8 @@
 #ifndef MAIN__H
 #define MAIN__H
 
+#include <stdint.h>
+
 //-------------------------
 // I2s defines
 //-------------------------
@@ -52,6 +54,22 @@
 #ifndef BRIGHTNESS
     #define BRIGHTNESS 15
 #endif //BRIGHTNESS
+
+#ifndef LOG_UART
+    #define LOG_UART uart1
+#endif //LOG_UART
+
+#ifndef LOG_UART_TX_PIN
+    #define LOG_UART_TX_PIN 9
+#endif //LOG_UART_TX_PIN
+
+#ifndef LOG_UART_RX_PIN
+    #define LOG_UART_RX_PIN 8
+#endif //LOG_UART_RX_PIN
+
+#ifndef LOG_UART_BAUD_RATE
+    #define LOG_UART_BAUD_RATE 115200
+#endif //LOG_UART_BAUD_RATE
 
 typedef int32_t usb_audio_sample;
 
