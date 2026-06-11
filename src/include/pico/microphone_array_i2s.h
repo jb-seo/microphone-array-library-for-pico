@@ -55,15 +55,15 @@ typedef enum {
     UASYNCIO
 } io_mode_t;
 
-typedef struct __attribute__((packed)) {
+typedef struct {
     uint32_t sample_l[4];
     uint32_t sample_r[4];
 } i2s_audio_sample;
 
 typedef struct _ring_buf_t {
     uint8_t *buffer;
-    size_t head;
-    size_t tail;
+    volatile size_t head;
+    volatile size_t tail;
     size_t size;
 } ring_buf_t;
 
@@ -83,6 +83,8 @@ typedef struct _microphone_array_i2s_obj_t {
     uint8_t dma_buffer[SIZEOF_DMA_BUFFER_IN_BYTES];
     ring_buf_t ring_buffer;
     uint8_t *ring_buffer_storage;
+    uint32_t dma_overflow_count;
+    uint32_t dma_overflow_bytes;
 } microphone_array_i2s_obj_t;
 
 // Buffer protocol

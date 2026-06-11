@@ -13,18 +13,22 @@
                     ;                  |/-- BCLK
 .wrap_target
 
-	set x, 30                   side 0b00
+	set x, 29                   side 0b00
 
 left_channel:
 	in pins, 4                  side 0b01
 	jmp x--, left_channel       side 0b00
+	in pins, 4                  side 0b01
+	nop                         side 0b10
 	in pins, 4                  side 0b11
 
-	set x, 30                   side 0b10
+	set x, 29                   side 0b10
 
 right_channel:
 	in pins, 4                  side 0b11
 	jmp x--, right_channel      side 0b10
+	in pins, 4                  side 0b11
+	nop                         side 0b00
 	in pins, 4                  side 0b01
 .wrap
 

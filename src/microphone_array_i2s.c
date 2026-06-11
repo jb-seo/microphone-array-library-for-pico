@@ -19,6 +19,7 @@ STATIC uint8_t dma_get_bits(int8_t bits);
 STATIC void dma_irq0_handler(void);
 STATIC void dma_irq1_handler(void);
 STATIC void microphone_array_i2s_deinit(microphone_array_i2s_obj_t *self);
+STATIC void deinterleave_words(uint32_t const in[4], uint32_t out[4]);
 
 // Ring Buffer
 // Thread safe when used with these constraints:
@@ -90,64 +91,19 @@ STATIC uint32_t fill_appbuf_from_ringbuf(microphone_array_i2s_obj_t *self, mp_bu
     //   Thus, for every 1 byte copied to the app buffer, 4 bytes are read from the ring buffer.
     //   If a 8kB app buffer is supplied, 32kB of audio samples is read from the ring buffer.
 
-    uint32_t num_bytes_copied_to_appbuf = 0;
     uint8_t *app_p = (uint8_t *)appbuf->buf;
-    uint8_t appbuf_sample_size_in_bytes = (self->bits == 16? 2 : 4) * 2;
-    uint32_t num_bytes_needed_from_ringbuf = appbuf->len * (I2S_RX_FRAME_SIZE_IN_BYTES / appbuf_sample_size_in_bytes);
-    uint8_t discard_byte;
-    // poll the ringbuf until a sample becomes available,  copy into appbuf using the mapping transform
-    int a_index = 0;
-    while (a_index < num_bytes_needed_from_ringbuf) {
-        while (ringbuf_pop(&self->ring_buffer, app_p+a_index) == false) {
+    uint32_t num_bytes_copied_to_appbuf = 0;
+
+    // This driver captures the raw 4-data-line I2S frame stream. The caller
+    // decodes the 32-byte i2s_audio_sample records with decode_sample().
+    while (num_bytes_copied_to_appbuf < appbuf->len) {
+        while (ringbuf_pop(&self->ring_buffer, app_p) == false) {
             ;
         }
-        a_index++;
         num_bytes_copied_to_appbuf++;
+        app_p++;
     }
-//     while (num_bytes_needed_from_ringbuf) {
 
-//         uint8_t f_index = get_frame_mapping_index(self->bits);
-
-//         for (uint8_t i = 0; i < I2S_RX_FRAME_SIZE_IN_BYTES; i++) {
-//             int8_t r_to_a_mapping = i2s_frame_map[f_index][i];
-//             if (r_to_a_mapping != -1) {
-//                 if (self->io_mode == BLOCKING) {
-//                     // poll the ringbuf until a sample becomes available,  copy into appbuf using the mapping transform
-//                     while (ringbuf_pop(&self->ring_buffer, app_p + r_to_a_mapping) == false) {
-//                         ;
-//                     }
-//                     num_bytes_copied_to_appbuf++;
-//                 } else if (self->io_mode == UASYNCIO) {
-//                     if (ringbuf_pop(&self->ring_buffer, app_p + r_to_a_mapping) == false) {
-//                         // ring buffer is empty, exit
-//                         goto exit;
-//                     } else {
-//                         num_bytes_copied_to_appbuf++;
-//                     }
-//                 } else {
-//                     return 0;  // should never get here (non-blocking mode does not use this function)
-//                 }
-//             } else { // r_a_mapping == -1
-//                 // discard unused byte from ring buffer
-//                 if (self->io_mode == BLOCKING) {
-//                     // poll the ringbuf until a sample becomes available
-//                     while (ringbuf_pop(&self->ring_buffer, &discard_byte) == false) {
-//                         ;
-//                     }
-//                 } else if (self->io_mode == UASYNCIO) {
-//                     if (ringbuf_pop(&self->ring_buffer, &discard_byte) == false) {
-//                         // ring buffer is empty, exit
-//                         goto exit;
-//                     }
-//                 } else {
-//                     return 0;  // should never get here (non-blocking mode does not use this function)
-//                 }
-//             }
-//             num_bytes_needed_from_ringbuf--;
-//         }
-//         app_p += appbuf_sample_size_in_bytes;
-//     }
-// exit:
     return num_bytes_copied_to_appbuf;
 }
 
@@ -188,6 +144,9 @@ STATIC void empty_dma(microphone_array_i2s_obj_t *self, uint8_t *dma_buffer_p) {
         for (uint32_t i = 0; i < SIZEOF_HALF_DMA_BUFFER_IN_BYTES; i++) {
             ringbuf_push(&self->ring_buffer, dma_buffer_p[i]);
         }
+    } else {
+        self->dma_overflow_count++;
+        self->dma_overflow_bytes += SIZEOF_HALF_DMA_BUFFER_IN_BYTES;
     }
 }
 
@@ -450,6 +409,23 @@ STATIC void dma_irq1_handler(void) {
     dma_irq_handler(1);
 }
 
+STATIC void deinterleave_words(uint32_t const in[4], uint32_t out[4]) {
+    memset(out, 0, sizeof(uint32_t) * 4);
+
+    for (uint32_t word_idx = 0; word_idx < 4; word_idx++) {
+        uint32_t word = in[word_idx];
+
+        for (uint32_t bit_idx = 0; bit_idx < 8; bit_idx++) {
+            uint32_t nibble = (word >> (28 - bit_idx * 4)) & 0x0f;
+
+            out[0] = (out[0] << 1) | ((nibble >> 0) & 0x01);
+            out[1] = (out[1] << 1) | ((nibble >> 1) & 0x01);
+            out[2] = (out[2] << 1) | ((nibble >> 2) & 0x01);
+            out[3] = (out[3] << 1) | ((nibble >> 3) & 0x01);
+        }
+    }
+}
+
 
 STATIC int microphone_array_i2s_init_helper(microphone_array_i2s_obj_t *self,
               mp_hal_pin_obj_t sck_base, mp_hal_pin_obj_t sd_base,
@@ -458,9 +434,8 @@ STATIC int microphone_array_i2s_init_helper(microphone_array_i2s_obj_t *self,
     // ---- Check validity of arguments ----
     //
 
-    // is Bits valid?
-    if ((i2s_bits != 16) &&
-        (i2s_bits != 32)) {
+    // This implementation captures raw 32-bit I2S words from four data lines.
+    if (i2s_bits != 32) {
         return -3;
     }
 
@@ -470,7 +445,9 @@ STATIC int microphone_array_i2s_init_helper(microphone_array_i2s_obj_t *self,
     // is Ibuf valid?
     if (ring_buffer_len > 0) {
         self->ring_buffer_storage = m_new(uint8_t, ring_buffer_len);
-        ;
+        if (self->ring_buffer_storage == NULL) {
+            return -5;
+        }
         ringbuf_init(&self->ring_buffer, self->ring_buffer_storage, ring_buffer_len);
     } else {
         return -5;
@@ -482,15 +459,25 @@ STATIC int microphone_array_i2s_init_helper(microphone_array_i2s_obj_t *self,
     self->rate = i2s_rate;
     self->ibuf = ring_buffer_len;
     self->io_mode = BLOCKING;
+    self->dma_overflow_count = 0;
+    self->dma_overflow_bytes = 0;
 
     irq_configure(self);
     int err = pio_configure(self);
     if (err != 0) {
+        irq_deinit(self);
+        free(self->ring_buffer_storage);
+        self->ring_buffer_storage = NULL;
         return err;
     }
     gpio_configure(self);
     err = dma_configure(self);
     if (err != 0) {
+        pio_deinit(self);
+        self->pio = NULL;
+        irq_deinit(self);
+        free(self->ring_buffer_storage);
+        self->ring_buffer_storage = NULL;
         return err;
     }
 
@@ -510,6 +497,7 @@ STATIC microphone_array_i2s_obj_t* microphone_array_i2s_make_new(uint8_t i2s_id,
     microphone_array_i2s_obj_t *self;
     if (microphone_array_i2s_obj[i2s_id] == NULL) {
         self = m_new_obj(microphone_array_i2s_obj_t);
+        memset(self, 0, sizeof(*self));
         microphone_array_i2s_obj[i2s_id] = self;
         self->i2s_id = i2s_id;
     } else {
@@ -527,17 +515,17 @@ STATIC microphone_array_i2s_obj_t* microphone_array_i2s_make_new(uint8_t i2s_id,
 STATIC void microphone_array_i2s_deinit(microphone_array_i2s_obj_t *self) {
     // use self->pio as in indication that I2S object has already been de-initialized
     if (self->pio != NULL) {
-        pio_deinit(self);
-        dma_deinit(self);
         irq_deinit(self);
+        dma_deinit(self);
+        pio_deinit(self);
         free(self->ring_buffer_storage);
+        self->ring_buffer_storage = NULL;
         self->pio = NULL;  // flag object as de-initialized
     }
 }
 
 STATIC int microphone_array_i2s_stream_read(microphone_array_i2s_obj_t *self, void *buf_in, size_t size) {
-    uint8_t appbuf_sample_size_in_bytes = (self->bits / 8) * 2;
-    if (size % appbuf_sample_size_in_bytes != 0) {
+    if (size % sizeof(uint32_t) != 0) {
         return -2;
     }
 
@@ -571,43 +559,8 @@ i2s_audio_sample decode_sample(i2s_audio_sample* sample_ptr_in)
 {
     i2s_audio_sample res;
 
-    for(int sample_idx = 0; sample_idx < 4; sample_idx++)
-    {
-        res.sample_l[sample_idx] = 0;
-        res.sample_r[sample_idx] = 0;
-    }
-
-    for(int sample_idx = 0; sample_idx < 4; sample_idx++)
-    {
-        for(int slice_idx=7; slice_idx >=0; slice_idx--){
-            uint32_t bit_slice_4 = (sample_ptr_in->sample_l[sample_idx]>>(slice_idx*4));
-            bool bit_sample_0 = (bit_slice_4 & 0x1) != 0x0;
-            bool bit_sample_1 = (bit_slice_4 & 0x2) != 0x0;
-            bool bit_sample_2 = (bit_slice_4 & 0x4) != 0x0;
-            bool bit_sample_3 = (bit_slice_4 & 0x8) != 0x0;
-
-            res.sample_l[0] = (res.sample_l[0]<<1) | bit_sample_0;
-            res.sample_l[1] = (res.sample_l[1]<<1) | bit_sample_1;
-            res.sample_l[2] = (res.sample_l[2]<<1) | bit_sample_2;
-            res.sample_l[3] = (res.sample_l[3]<<1) | bit_sample_3;
-        }
-    }
-
-    for(int sample_idx = 0; sample_idx < 4; sample_idx++)
-    {
-        for(int slice_idx=7; slice_idx >=0; slice_idx--){
-            uint32_t bit_slice_4 = (sample_ptr_in->sample_r[sample_idx]>>(slice_idx*4));
-            bool bit_sample_0 = (bit_slice_4 & 0x1) != 0x0;
-            bool bit_sample_1 = (bit_slice_4 & 0x2) != 0x0;
-            bool bit_sample_2 = (bit_slice_4 & 0x4) != 0x0;
-            bool bit_sample_3 = (bit_slice_4 & 0x8) != 0x0;
-
-            res.sample_r[0] = (res.sample_r[0]<<1) | bit_sample_0;
-            res.sample_r[1] = (res.sample_r[1]<<1) | bit_sample_1;
-            res.sample_r[2] = (res.sample_r[2]<<1) | bit_sample_2;
-            res.sample_r[3] = (res.sample_r[3]<<1) | bit_sample_3;
-        }
-    }
+    deinterleave_words(sample_ptr_in->sample_l, res.sample_l);
+    deinterleave_words(sample_ptr_in->sample_r, res.sample_r);
 
     // printf("DBG IN %.8x %.8x %.8x %.8x %.8x %.8x %.8x %.8x\n",
     //             sample_ptr_in->sample_l[0], sample_ptr_in->sample_l[1], sample_ptr_in->sample_l[2], sample_ptr_in->sample_l[3],
