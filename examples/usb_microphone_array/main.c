@@ -54,6 +54,11 @@
 #define AUDIO_SAMPLE_RATE CFG_TUD_AUDIO_FUNC_1_SAMPLE_RATE
 #define SAMPLE_BUFFER_SIZE  (AUDIO_SAMPLE_RATE/1000)
 
+// Default per-channel mic volume fed into vol_to_db_convert().
+// db_to_vol[] is ~1 dB per step and volume 0 maps to the max (index 90, 0x7FFF).
+// Each -1 here is ~ -1 dB, so -21 ~= -20 dB below max (index 70, 0x0CCC).
+#define DEFAULT_MIC_VOLUME  (-21)
+
 /* Blink pattern
  * - 250 ms  : device not mounted
  * - 1000 ms : device mounted
@@ -139,12 +144,13 @@ static void init_microphone_settings(void) {
 
   for (int i = 0; i < (CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX + 1); i++) {
     microphone_settings.mute[i] = false;
-    microphone_settings.volume[i] = DEFAULT_VOLUME;
-    microphone_settings.volume_db[i] = vol_to_db_convert(false, DEFAULT_VOLUME);
-  }
+    microphone_settings.volume[i] = DEFAULT_MIC_VOLUME;
+    microphone_settings.volume_db[i] = vol_to_db_convert(false, DEFAULT_MIC_VOLUME);
 
-  for (int i = 0; i < CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX; i++) {
-    microphone_settings.volume_mul_db[i] = microphone_settings.volume_db[0] * microphone_settings.volume_db[i + 1];
+    // The gain path reads these globals (vol_to_db_convert(mute[], volume[]) in
+    // on_usb_microphone_tx_post_load), so seed them with the default level too.
+    mute[i] = false;
+    volume[i] = DEFAULT_MIC_VOLUME;
   }
 }
 
@@ -455,9 +461,9 @@ bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p
                 ret;
 
             ret.wNumSubRanges = 1;
-            ret.subrange[0].bMin = tu_htole16(0x8001); // -90 dB
-            ret.subrange[0].bMax = tu_htole16(0x7FFF); // +90 dB
-            ret.subrange[0].bRes = tu_htole16(0x0001); // 1 dB steps
+            ret.subrange[0].bMin = -90;   // -90 dB
+            ret.subrange[0].bMax = 90;    // +90 dB
+            ret.subrange[0].bRes = 1;     // 1 dB steps
 
             return tud_audio_buffer_and_schedule_control_xfer(rhport, p_request, (void *) &ret, sizeof(ret));
 
@@ -589,11 +595,6 @@ void usb_microphone_mute_handler(int8_t bChannelNumber, int8_t mute_in)
   microphone_settings.mute[bChannelNumber] = mute_in;
   microphone_settings.volume_db[bChannelNumber] = vol_to_db_convert(microphone_settings.mute[bChannelNumber], microphone_settings.volume[bChannelNumber]);
 
-  for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX); i++) {
-    microphone_settings.volume_mul_db[i] = microphone_settings.volume_db[0]
-      * microphone_settings.volume_db[i+1];
-  }
-
   microphone_settings.status_updated = true;
   printf("[audio] mute ch=%d value=%d volume_db=%lu\n",
          bChannelNumber, mute_in, (unsigned long) microphone_settings.volume_db[bChannelNumber]);
@@ -601,21 +602,10 @@ void usb_microphone_mute_handler(int8_t bChannelNumber, int8_t mute_in)
 
 void usb_microphone_volume_handler(int8_t bChannelNumber, int16_t volume_in)
 {
-  // If value in range -91 to 0, apply as is
-  if((volume_in >= -91) && (volume_in <= 0))
-    microphone_settings.volume[bChannelNumber] = volume_in;
-   else { // Need to convert the value
-     int16_t volume_tmp = volume_in >> ENC_NUM_OF_FP_BITS; // Value in range -128 to 127
-     volume_tmp = volume_tmp - 127; // Value in range -255 to 0. Need to have -91 to 0
-     volume_tmp = (volume_tmp*91)/255;
-     microphone_settings.volume[bChannelNumber] = volume_tmp;    
-  }
+  // Store the raw host value as-is, exactly like the _led example. The actual
+  // gain is derived from this with vol_to_db_convert() in on_usb_microphone_tx_post_load.
+  microphone_settings.volume[bChannelNumber] = volume_in;
   microphone_settings.volume_db[bChannelNumber] = vol_to_db_convert(microphone_settings.mute[bChannelNumber], microphone_settings.volume[bChannelNumber]);
-
-  for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX); i++) {
-    microphone_settings.volume_mul_db[i] = microphone_settings.volume_db[0]
-      * microphone_settings.volume_db[i+1];
-  }
 
   microphone_settings.status_updated = true;
   printf("[audio] volume ch=%d raw=%d applied=%d volume_db=%lu\n",
@@ -665,6 +655,15 @@ void on_usb_microphone_tx_pre_load(uint8_t rhport, uint8_t itf, uint8_t ep_in, u
 
 void on_usb_microphone_tx_post_load(uint8_t rhport, uint16_t n_bytes_copied, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting)
 {
+  // Derive the per-channel gain from the raw USB volume/mute the same way the
+  // _led example does: vol_to_db_convert() straight from the stored values,
+  // recomputed every callback, no master multiply. Channel 0 acts as the first
+  // output channel's control (matching _led's master handling).
+  uint16_t volume_db[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX];
+  for (int ch = 0; ch < CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX; ch++) {
+    volume_db[ch] = vol_to_db_convert(mute[ch], volume[ch]);
+  }
+
   int32_t buffer[4*2*SAMPLE_BUFFER_SIZE];
   if(i2s0) {
     // Read data from microphone
@@ -677,26 +676,26 @@ void on_usb_microphone_tx_post_load(uint8_t rhport, uint16_t n_bytes_copied, uin
 #if CFG_TUD_AUDIO_ENABLE_ENCODING
       for(uint32_t i = 0; i < num_of_frames_read; i++){
         i2s_audio_sample sample = decode_sample(&(sample_ptr[i]));
-        i2s_dummy_buffer[0][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[0]), microphone_settings.volume_mul_db[0]); // TODO: check this value
-        i2s_dummy_buffer[0][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[0]), microphone_settings.volume_mul_db[1]); // TODO: check this value
-        i2s_dummy_buffer[1][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[1]), microphone_settings.volume_mul_db[2]); // TODO: check this value
-        i2s_dummy_buffer[1][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[1]), microphone_settings.volume_mul_db[3]); // TODO: check this value
-        i2s_dummy_buffer[2][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[2]), microphone_settings.volume_mul_db[4]); // TODO: check this value
-        i2s_dummy_buffer[2][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[2]), microphone_settings.volume_mul_db[5]); // TODO: check this value
-        i2s_dummy_buffer[3][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[3]), microphone_settings.volume_mul_db[6]); // TODO: check this value
-        i2s_dummy_buffer[3][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[3]), microphone_settings.volume_mul_db[7]); // TODO: check this value
+        i2s_dummy_buffer[0][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[0]), volume_db[0]);
+        i2s_dummy_buffer[0][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[0]), volume_db[1]);
+        i2s_dummy_buffer[1][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[1]), volume_db[2]);
+        i2s_dummy_buffer[1][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[1]), volume_db[3]);
+        i2s_dummy_buffer[2][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[2]), volume_db[4]);
+        i2s_dummy_buffer[2][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[2]), volume_db[5]);
+        i2s_dummy_buffer[3][i*2+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[3]), volume_db[6]);
+        i2s_dummy_buffer[3][i*2+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[3]), volume_db[7]);
       }
-#else 
+#else
       for(uint32_t i = 0; i < num_of_frames_read; i++){
         i2s_audio_sample sample = decode_sample(&(sample_ptr[i]));
-        i2s_dummy_buffer[i*8+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[0]), microphone_settings.volume_mul_db[0]); // TODO: check this value
-        i2s_dummy_buffer[i*8+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[0]), microphone_settings.volume_mul_db[1]); // TODO: check this value
-        i2s_dummy_buffer[i*8+2] = i2s_to_usb_32b_sample_convert((sample.sample_l[1]), microphone_settings.volume_mul_db[2]); // TODO: check this value
-        i2s_dummy_buffer[i*8+3] = i2s_to_usb_32b_sample_convert((sample.sample_r[1]), microphone_settings.volume_mul_db[3]); // TODO: check this value
-        i2s_dummy_buffer[i*8+4] = i2s_to_usb_32b_sample_convert((sample.sample_l[2]), microphone_settings.volume_mul_db[4]); // TODO: check this value
-        i2s_dummy_buffer[i*8+5] = i2s_to_usb_32b_sample_convert((sample.sample_r[2]), microphone_settings.volume_mul_db[5]); // TODO: check this value
-        i2s_dummy_buffer[i*8+6] = i2s_to_usb_32b_sample_convert((sample.sample_l[3]), microphone_settings.volume_mul_db[6]); // TODO: check this value
-        i2s_dummy_buffer[i*8+7] = i2s_to_usb_32b_sample_convert((sample.sample_r[3]), microphone_settings.volume_mul_db[7]); // TODO: check this value
+        i2s_dummy_buffer[i*8+0] = i2s_to_usb_32b_sample_convert((sample.sample_l[0]), volume_db[0]);
+        i2s_dummy_buffer[i*8+1] = i2s_to_usb_32b_sample_convert((sample.sample_r[0]), volume_db[1]);
+        i2s_dummy_buffer[i*8+2] = i2s_to_usb_32b_sample_convert((sample.sample_l[1]), volume_db[2]);
+        i2s_dummy_buffer[i*8+3] = i2s_to_usb_32b_sample_convert((sample.sample_r[1]), volume_db[3]);
+        i2s_dummy_buffer[i*8+4] = i2s_to_usb_32b_sample_convert((sample.sample_l[2]), volume_db[4]);
+        i2s_dummy_buffer[i*8+5] = i2s_to_usb_32b_sample_convert((sample.sample_r[2]), volume_db[5]);
+        i2s_dummy_buffer[i*8+6] = i2s_to_usb_32b_sample_convert((sample.sample_l[3]), volume_db[6]);
+        i2s_dummy_buffer[i*8+7] = i2s_to_usb_32b_sample_convert((sample.sample_r[3]), volume_db[7]);
       }
 #endif
     }
@@ -704,5 +703,10 @@ void on_usb_microphone_tx_post_load(uint8_t rhport, uint16_t n_bytes_copied, uin
 }
 
 uint32_t i2s_to_usb_32b_sample_convert(uint32_t sample, uint32_t volume_db){
-    return sample;
+  // Sign-extend the 24-bit two's complement sample coming from the INMP441,
+  // apply the per-channel gain and scale back. Mirrors the _led example.
+  int64_t sample_tmp = (sample >= 0x800000) ? -(int64_t)(0xFFFFFFFF - sample + 1) : (int64_t)sample;
+  sample_tmp = (int64_t)volume_db * sample_tmp;
+  sample_tmp = sample_tmp >> 8;
+  return (uint32_t)sample_tmp;
 }

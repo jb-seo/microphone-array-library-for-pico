@@ -56,7 +56,7 @@ tusb_desc_device_t const desc_device =
 
     .idVendor           = 0xCafe,
     .idProduct          = USB_PID,
-    .bcdDevice          = 0x0100,
+    .bcdDevice          = 0x0108,
 
     .iManufacturer      = 0x01,
     .iProduct           = 0x02,
@@ -131,7 +131,7 @@ enum {
 char const* string_desc_arr [] = {
     (const char[]) { 0x09, 0x04 }, // 0: is supported language is English (0x0409)
     "Raspberry Pi",                     // 1: Manufacturer
-    "Pico Microphone",                  // 2: Product
+    "Pico Microphone 8ch 16k32b",                  // 2: Product
     NULL,                          // 3: Serials will use unique ID if possible
     "UAC2",                        // 4: Audio Interface
 };
