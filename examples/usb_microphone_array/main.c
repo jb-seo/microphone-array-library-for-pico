@@ -54,10 +54,11 @@
 #define AUDIO_SAMPLE_RATE CFG_TUD_AUDIO_FUNC_1_SAMPLE_RATE
 #define SAMPLE_BUFFER_SIZE  (AUDIO_SAMPLE_RATE/1000)
 
-// Default per-channel mic volume fed into vol_to_db_convert().
-// db_to_vol[] is ~1 dB per step and volume 0 maps to the max (index 90, 0x7FFF).
-// Each -1 here is ~ -1 dB, so -21 ~= -20 dB below max (index 70, 0x0CCC).
-#define DEFAULT_MIC_VOLUME  (-21)
+// USB volume is exchanged in UAC2 units (1/256 dB). The device offers -90..0 dB, so the
+// host's 100 % (0 dB) is unity gain: db_to_vol[] tops out at 0x7FFF = 1.0 in Q15. Samples
+// leave the device unamplified; the host-side beamformer applies any gain it needs.
+#define VOLUME_DB_MIN       (-90)
+#define DEFAULT_MIC_VOLUME  (0)     // dB
 
 /* Blink pattern
  * - 250 ms  : device not mounted
@@ -147,10 +148,9 @@ static void init_microphone_settings(void) {
     microphone_settings.volume[i] = DEFAULT_MIC_VOLUME;
     microphone_settings.volume_db[i] = vol_to_db_convert(false, DEFAULT_MIC_VOLUME);
 
-    // The gain path reads these globals (vol_to_db_convert(mute[], volume[]) in
-    // on_usb_microphone_tx_post_load), so seed them with the default level too.
+    // USB control state as the host sees it (volume in 1/256 dB).
     mute[i] = false;
-    volume[i] = DEFAULT_MIC_VOLUME;
+    volume[i] = (uint16_t)(DEFAULT_MIC_VOLUME * 256);
   }
 }
 
@@ -461,9 +461,10 @@ bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p
                 ret;
 
             ret.wNumSubRanges = 1;
-            ret.subrange[0].bMin = -90;   // -90 dB
-            ret.subrange[0].bMax = 90;    // +90 dB
-            ret.subrange[0].bRes = 1;     // 1 dB steps
+            // UAC2 volume unit is 1/256 dB: -90 dB .. 0 dB (unity) in 1 dB steps
+            ret.subrange[0].bMin = (int16_t)(VOLUME_DB_MIN * 256);
+            ret.subrange[0].bMax = 0;
+            ret.subrange[0].bRes = 256;
 
             return tud_audio_buffer_and_schedule_control_xfer(rhport, p_request, (void *) &ret, sizeof(ret));
 
@@ -602,9 +603,12 @@ void usb_microphone_mute_handler(int8_t bChannelNumber, int8_t mute_in)
 
 void usb_microphone_volume_handler(int8_t bChannelNumber, int16_t volume_in)
 {
-  // Store the raw host value as-is, exactly like the _led example. The actual
-  // gain is derived from this with vol_to_db_convert() in on_usb_microphone_tx_post_load.
-  microphone_settings.volume[bChannelNumber] = volume_in;
+  // volume_in is in 1/256 dB (UAC2). Keep whole dB clamped to the offered range; the
+  // gain (Q15) is derived from it with vol_to_db_convert() in on_usb_microphone_tx_post_load.
+  int16_t db = volume_in / 256;
+  if (db < VOLUME_DB_MIN) db = VOLUME_DB_MIN;
+  if (db > 0) db = 0;
+  microphone_settings.volume[bChannelNumber] = db;
   microphone_settings.volume_db[bChannelNumber] = vol_to_db_convert(microphone_settings.mute[bChannelNumber], microphone_settings.volume[bChannelNumber]);
 
   microphone_settings.status_updated = true;
@@ -655,13 +659,14 @@ void on_usb_microphone_tx_pre_load(uint8_t rhport, uint8_t itf, uint8_t ep_in, u
 
 void on_usb_microphone_tx_post_load(uint8_t rhport, uint16_t n_bytes_copied, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting)
 {
-  // Derive the per-channel gain from the raw USB volume/mute the same way the
-  // _led example does: vol_to_db_convert() straight from the stored values,
-  // recomputed every callback, no master multiply. Channel 0 acts as the first
-  // output channel's control (matching _led's master handling).
-  uint16_t volume_db[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX];
+  // Per-channel gain in Q15 (0x7FFF = unity). UAC2 feature-unit channel 0 is the master
+  // control and channels 1..N are the logical output channels, so output channel k uses
+  // master * channel (k + 1).
+  uint32_t master_q15 = vol_to_db_convert(microphone_settings.mute[0], microphone_settings.volume[0]);
+  uint32_t volume_db[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX];
   for (int ch = 0; ch < CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX; ch++) {
-    volume_db[ch] = vol_to_db_convert(mute[ch], volume[ch]);
+    uint32_t ch_q15 = vol_to_db_convert(microphone_settings.mute[ch + 1], microphone_settings.volume[ch + 1]);
+    volume_db[ch] = (master_q15 * ch_q15) >> 15;
   }
 
   int32_t buffer[4*2*SAMPLE_BUFFER_SIZE];
@@ -703,10 +708,12 @@ void on_usb_microphone_tx_post_load(uint8_t rhport, uint16_t n_bytes_copied, uin
 }
 
 uint32_t i2s_to_usb_32b_sample_convert(uint32_t sample, uint32_t volume_db){
-  // Sign-extend the 24-bit two's complement sample coming from the INMP441,
-  // apply the per-channel gain and scale back. Mirrors the _led example.
-  int64_t sample_tmp = (sample >= 0x800000) ? -(int64_t)(0xFFFFFFFF - sample + 1) : (int64_t)sample;
-  sample_tmp = (int64_t)volume_db * sample_tmp;
-  sample_tmp = sample_tmp >> 8;
-  return (uint32_t)sample_tmp;
+  // The PIO shifts in the whole 32-bit I2S slot, so the mic's 24-bit word arrives
+  // left-justified: it already is a signed 32-bit sample (no 24-bit sign extension).
+  // volume_db is a Q15 gain (0x7FFF = unity). Saturate rather than letting an
+  // overflowing product wrap around to the opposite sign.
+  int64_t sample_tmp = ((int64_t)(int32_t)sample * (int64_t)volume_db) >> 15;
+  if (sample_tmp > INT32_MAX) sample_tmp = INT32_MAX;
+  if (sample_tmp < INT32_MIN) sample_tmp = INT32_MIN;
+  return (uint32_t)(int32_t)sample_tmp;
 }
