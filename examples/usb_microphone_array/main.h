@@ -15,7 +15,7 @@
 #endif //PIN_WS
 
 #ifndef PIN_SD0
-    #define PIN_SD0 (PIN_WS + 1) // Can be different
+    #define PIN_SD0 (PIN_WS + 5) // Can be different
 #endif //PIN_SD0
 
 #ifndef PIN_SD1
@@ -54,22 +54,6 @@
 #ifndef BRIGHTNESS
     #define BRIGHTNESS 15
 #endif //BRIGHTNESS
-
-#ifndef LOG_UART
-    #define LOG_UART uart1
-#endif //LOG_UART
-
-#ifndef LOG_UART_TX_PIN
-    #define LOG_UART_TX_PIN 9
-#endif //LOG_UART_TX_PIN
-
-#ifndef LOG_UART_RX_PIN
-    #define LOG_UART_RX_PIN 8
-#endif //LOG_UART_RX_PIN
-
-#ifndef LOG_UART_BAUD_RATE
-    #define LOG_UART_BAUD_RATE 115200
-#endif //LOG_UART_BAUD_RATE
 
 typedef int32_t usb_audio_sample;
 

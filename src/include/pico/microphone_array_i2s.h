@@ -102,4 +102,10 @@ microphone_array_i2s_obj_t* create_microphone_array_i2s(uint8_t i2s_id,
 
 int microphone_array_i2s_read_stream(microphone_array_i2s_obj_t *self, void *buf_in, size_t size);
 
+// Non-blocking read of complete 32-byte, eight-channel I2S frames. Returns the
+// bytes copied (zero if no complete frame is ready), or -2 for invalid arguments.
+// size must be a multiple of sizeof(i2s_audio_sample). Use one consumer per device;
+// do not mix this API with reads that leave the stream between frame boundaries.
+int microphone_array_i2s_read_available(microphone_array_i2s_obj_t *self, void *buf_in, size_t size);
+
 i2s_audio_sample decode_sample(i2s_audio_sample* sample_ptr_in);

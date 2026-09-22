@@ -1,5 +1,5 @@
 #include "pico/microphone_array_i2s.h"
-#include "pico/stdio.h"
+#include "hardware/sync.h"
 
 STATIC microphone_array_i2s_obj_t* microphone_array_i2s_obj[MAX_I2S_RP2] = {NULL, NULL};
 
@@ -48,7 +48,6 @@ STATIC bool ringbuf_push(ring_buf_t *rbuf, uint8_t data) {
 }
 
 STATIC bool ringbuf_pop(ring_buf_t *rbuf, uint8_t *data) {
-    stdio_flush();
     if (rbuf->head == rbuf->tail) {
         // empty
         return false;
@@ -73,6 +72,38 @@ STATIC size_t ringbuf_available_data(ring_buf_t *rbuf) {
 
 STATIC size_t ringbuf_available_space(ring_buf_t *rbuf) {
     return rbuf->size - ringbuf_available_data(rbuf) - 1;
+}
+
+// Publish indices only after the copy, so the DMA producer and application
+// consumer never see partially copied blocks. Neither operation waits for data.
+STATIC size_t ringbuf_read(ring_buf_t *rbuf, void *dest, size_t len) {
+    size_t available = ringbuf_available_data(rbuf);
+    if (len > available) len = available;
+    if (len == 0) return 0;
+
+    size_t head = rbuf->head;
+    size_t first = rbuf->size - head;
+    if (first > len) first = len;
+    __dmb();
+    memcpy(dest, rbuf->buffer + head, first);
+    memcpy((uint8_t *)dest + first, rbuf->buffer, len - first);
+    __dmb();
+    rbuf->head = (head + len) % rbuf->size;
+    return len;
+}
+
+STATIC bool ringbuf_write(ring_buf_t *rbuf, const void *src, size_t len) {
+    if (ringbuf_available_space(rbuf) < len) return false;
+
+    size_t tail = rbuf->tail;
+    size_t first = rbuf->size - tail;
+    if (first > len) first = len;
+    __dmb();
+    memcpy(rbuf->buffer + tail, src, first);
+    memcpy(rbuf->buffer, (const uint8_t *)src + first, len - first);
+    __dmb();
+    rbuf->tail = (tail + len) % rbuf->size;
+    return true;
 }
 
 STATIC int8_t get_frame_mapping_index(int8_t bits) {
@@ -139,12 +170,8 @@ STATIC uint32_t copy_appbuf_to_ringbuf(microphone_array_i2s_obj_t *self, mp_buff
 
 // function is used in IRQ context
 STATIC void empty_dma(microphone_array_i2s_obj_t *self, uint8_t *dma_buffer_p) {
-    // when space exists, copy samples into ring buffer
-    if (ringbuf_available_space(&self->ring_buffer) >= SIZEOF_HALF_DMA_BUFFER_IN_BYTES) {
-        for (uint32_t i = 0; i < SIZEOF_HALF_DMA_BUFFER_IN_BYTES; i++) {
-            ringbuf_push(&self->ring_buffer, dma_buffer_p[i]);
-        }
-    } else {
+    // Drop a whole DMA block on overflow, preserving the I2S frame boundary.
+    if (!ringbuf_write(&self->ring_buffer, dma_buffer_p, SIZEOF_HALF_DMA_BUFFER_IN_BYTES)) {
         self->dma_overflow_count++;
         self->dma_overflow_bytes += SIZEOF_HALF_DMA_BUFFER_IN_BYTES;
     }
@@ -554,6 +581,20 @@ int microphone_array_i2s_read_stream(microphone_array_i2s_obj_t *self, void *buf
     return microphone_array_i2s_stream_read(self, buf_in, size);
 }
 
+int microphone_array_i2s_read_available(microphone_array_i2s_obj_t *self, void *buf_in, size_t size)
+{
+    const size_t frame_size = sizeof(i2s_audio_sample);
+    if (self == NULL || self->ring_buffer_storage == NULL ||
+            (size != 0 && buf_in == NULL) || size % frame_size != 0) {
+        return -2;
+    }
+
+    size_t available = ringbuf_available_data(&self->ring_buffer);
+    if (size > available) size = available;
+    size -= size % frame_size;
+    return (int)ringbuf_read(&self->ring_buffer, buf_in, size);
+}
+
 
 i2s_audio_sample decode_sample(i2s_audio_sample* sample_ptr_in)
 {
@@ -561,14 +602,6 @@ i2s_audio_sample decode_sample(i2s_audio_sample* sample_ptr_in)
 
     deinterleave_words(sample_ptr_in->sample_l, res.sample_l);
     deinterleave_words(sample_ptr_in->sample_r, res.sample_r);
-
-    // printf("DBG IN %.8x %.8x %.8x %.8x %.8x %.8x %.8x %.8x\n",
-    //             sample_ptr_in->sample_l[0], sample_ptr_in->sample_l[1], sample_ptr_in->sample_l[2], sample_ptr_in->sample_l[3],
-    //             sample_ptr_in->sample_r[0], sample_ptr_in->sample_r[1], sample_ptr_in->sample_r[2], sample_ptr_in->sample_r[3]);
-
-    // printf("DBG OUT %.8x %.8x %.8x %.8x %.8x %.8x %.8x %.8x\n",
-    //             res.sample_l[0], res.sample_l[1], res.sample_l[2], res.sample_l[3],
-    //             res.sample_r[0], res.sample_r[1], res.sample_r[2], res.sample_r[3]);
 
     return res;
 }
