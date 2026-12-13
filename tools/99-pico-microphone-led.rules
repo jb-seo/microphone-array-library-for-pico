@@ -1,0 +1,2 @@
+# Pico Microphone 8ch 16k32b (VID 0xcafe, PID 0x4010)
+SUBSYSTEM=="usb", ATTR{idVendor}=="cafe", ATTR{idProduct}=="4010", MODE="0660", TAG+="uaccess"

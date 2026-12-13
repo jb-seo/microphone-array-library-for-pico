@@ -15,7 +15,7 @@
 #endif //PIN_WS
 
 #ifndef PIN_SD0
-    #define PIN_SD0 (PIN_WS + 5) // Can be different
+    #define PIN_SD0 6 // MIC_D0..D3 use consecutive GPIOs GP6..GP9
 #endif //PIN_SD0
 
 #ifndef PIN_SD1

@@ -5,7 +5,7 @@
 
 void sk9822_led_animation(led_animation_obj* self, sk9822_obj* sk9822){
 	self->msSinceBoot = to_ms_since_boot(get_absolute_time());
-	if ((self->msSinceBoot - self->msLedAnimationTriggered) > 100/25){// 25 FPS
+	if ((self->msSinceBoot - self->msLedAnimationTriggered) >= 1000/25){// 25 FPS
 		self->msLedAnimationTriggered = self->msSinceBoot;
 		if (self->sample_valid_cntr > 0){ // We have a sample from USB
 			sk9822_led_animation_mic_samples(self, sk9822);

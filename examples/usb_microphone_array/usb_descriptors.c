@@ -56,7 +56,7 @@ tusb_desc_device_t const desc_device =
 
     .idVendor           = 0xCafe,
     .idProduct          = USB_PID,
-    .bcdDevice          = 0x0108,
+    .bcdDevice          = 0x0109,
 
     .iManufacturer      = 0x01,
     .iProduct           = 0x02,
