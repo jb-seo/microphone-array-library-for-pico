@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.12)
 # rest of your project
 add_executable(usb_microphone_array
     main.c
+    decimator.c
     usb_led_control.c
     usb_descriptors.c
 )

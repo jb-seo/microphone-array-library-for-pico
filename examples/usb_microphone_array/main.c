@@ -46,8 +46,9 @@
 //--------------------------------------------------------------------+
 #define AUDIO_SAMPLE_RATE CFG_TUD_AUDIO_FUNC_1_SAMPLE_RATE
 #define SAMPLE_BUFFER_SIZE  (AUDIO_SAMPLE_RATE/1000)
-// Keep 16 complete DMA blocks (16 ms at 16 kHz), plus the ring's sentinel byte.
-#define I2S_RING_BUFFER_SIZE (16 * SIZEOF_HALF_DMA_BUFFER_IN_BYTES + 1)
+// Keep 32 complete DMA blocks (16 ms at the 32 kHz capture rate), plus the ring's sentinel byte.
+#define I2S_RING_BUFFER_BLOCKS 32
+#define I2S_RING_BUFFER_SIZE (I2S_RING_BUFFER_BLOCKS * SIZEOF_HALF_DMA_BUFFER_IN_BYTES + 1)
 
 #define FIXED_MIC_GAIN 8
 
@@ -89,6 +90,7 @@ uint32_t i2s_to_usb_32b_sample_convert(uint32_t sample);
 // Pointer to I2S handler
 microphone_array_i2s_obj_t* i2s0 = NULL;
 static bool audio_streaming = false;
+static decimator_t decimator;
 
 static sk9822_config led_config = {
     .led_strip_id = 0,
@@ -340,47 +342,58 @@ void audio_task(void)
   }
   if (frames_to_read == 0) return;
 
-  i2s_audio_sample buffer[SAMPLE_BUFFER_SIZE];
+  // Up to DECIMATOR_FACTOR captured frames per USB frame; an odd leftover stays
+  // inside the decimator, so the output never exceeds frames_to_read.
+  static i2s_audio_sample buffer[SAMPLE_BUFFER_SIZE * DECIMATOR_FACTOR];
+  static bool decimator_primed = false;
   int num_bytes_read = microphone_array_i2s_read_available(i2s0, buffer,
-      frames_to_read * sizeof(buffer[0]));
+      frames_to_read * DECIMATOR_FACTOR * sizeof(buffer[0]));
   // Also drain capture while stopped/suspended so a new recording gets fresh data.
+  if (!streaming && decimator_primed) {
+    decimator_reset(&decimator);
+    decimator_primed = false;
+  }
   if (num_bytes_read <= 0 || !streaming) return;
+  decimator_primed = true;
   size_t num_of_frames_read = (size_t)num_bytes_read / sizeof(buffer[0]);
 
-#if CFG_TUD_AUDIO_ENABLE_ENCODING
+  size_t num_of_frames_out = 0;
   for (size_t i = 0; i < num_of_frames_read; i++) {
     i2s_audio_sample sample = decode_sample(&buffer[i]);
-    usb_audio_buffer[0][i*2+0] = i2s_to_usb_32b_sample_convert(sample.sample_l[0]);
-    usb_audio_buffer[0][i*2+1] = i2s_to_usb_32b_sample_convert(sample.sample_r[0]);
-    usb_audio_buffer[1][i*2+0] = i2s_to_usb_32b_sample_convert(sample.sample_l[1]);
-    usb_audio_buffer[1][i*2+1] = i2s_to_usb_32b_sample_convert(sample.sample_r[1]);
-    usb_audio_buffer[2][i*2+0] = i2s_to_usb_32b_sample_convert(sample.sample_l[2]);
-    usb_audio_buffer[2][i*2+1] = i2s_to_usb_32b_sample_convert(sample.sample_r[2]);
     // MIC_DAT3 has only the center microphone, strapped to the I2S right slot.
     // Expose it as logical channel 7 and leave channel 8 unused.
-    usb_audio_buffer[3][i*2+0] = i2s_to_usb_32b_sample_convert(sample.sample_r[3]);
-    usb_audio_buffer[3][i*2+1] = 0;
+    int32_t in[DECIMATOR_CHANNELS] = {
+      (int32_t)sample.sample_l[0], (int32_t)sample.sample_r[0],
+      (int32_t)sample.sample_l[1], (int32_t)sample.sample_r[1],
+      (int32_t)sample.sample_l[2], (int32_t)sample.sample_r[2],
+      (int32_t)sample.sample_r[3],
+    };
+    int32_t out[DECIMATOR_CHANNELS];
+    if (!decimator_push(&decimator, in, out)) continue;
+
+    size_t o = num_of_frames_out++;
+#if CFG_TUD_AUDIO_ENABLE_ENCODING
+    for (int ch = 0; ch < DECIMATOR_CHANNELS; ch++) {
+      usb_audio_buffer[ch / 2][o*2 + ch % 2] = i2s_to_usb_32b_sample_convert((uint32_t)out[ch]);
+    }
+    usb_audio_buffer[3][o*2+1] = 0;
+#else
+    for (int ch = 0; ch < DECIMATOR_CHANNELS; ch++) {
+      usb_audio_buffer[o*8 + ch] = i2s_to_usb_32b_sample_convert((uint32_t)out[ch]);
+    }
+    usb_audio_buffer[o*8+7] = 0;
+#endif
   }
-  uint16_t bytes_per_fifo = (uint16_t)(num_of_frames_read *
+  if (num_of_frames_out == 0) return;
+
+#if CFG_TUD_AUDIO_ENABLE_ENCODING
+  uint16_t bytes_per_fifo = (uint16_t)(num_of_frames_out *
       CFG_TUD_AUDIO_FUNC_1_N_BYTES_PER_SAMPLE_TX * CFG_TUD_AUDIO_FUNC_1_CHANNEL_PER_FIFO_TX);
   for (uint8_t ch = 0; ch < CFG_TUD_AUDIO_FUNC_1_N_TX_SUPP_SW_FIFO; ch++) {
     tud_audio_write_support_ff(ch, usb_audio_buffer[ch], bytes_per_fifo);
   }
 #else
-  for (size_t i = 0; i < num_of_frames_read; i++) {
-    i2s_audio_sample sample = decode_sample(&buffer[i]);
-    usb_audio_buffer[i*8+0] = i2s_to_usb_32b_sample_convert(sample.sample_l[0]);
-    usb_audio_buffer[i*8+1] = i2s_to_usb_32b_sample_convert(sample.sample_r[0]);
-    usb_audio_buffer[i*8+2] = i2s_to_usb_32b_sample_convert(sample.sample_l[1]);
-    usb_audio_buffer[i*8+3] = i2s_to_usb_32b_sample_convert(sample.sample_r[1]);
-    usb_audio_buffer[i*8+4] = i2s_to_usb_32b_sample_convert(sample.sample_l[2]);
-    usb_audio_buffer[i*8+5] = i2s_to_usb_32b_sample_convert(sample.sample_r[2]);
-    // MIC_DAT3 has only the center microphone, strapped to the I2S right slot.
-    // Expose it as logical channel 7 and leave channel 8 unused.
-    usb_audio_buffer[i*8+6] = i2s_to_usb_32b_sample_convert(sample.sample_r[3]);
-    usb_audio_buffer[i*8+7] = 0;
-  }
-  uint16_t bytes_to_write = (uint16_t)(num_of_frames_read *
+  uint16_t bytes_to_write = (uint16_t)(num_of_frames_out *
       CFG_TUD_AUDIO_FUNC_1_N_BYTES_PER_SAMPLE_TX * CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX);
   tud_audio_write(usb_audio_buffer, bytes_to_write);
 #endif

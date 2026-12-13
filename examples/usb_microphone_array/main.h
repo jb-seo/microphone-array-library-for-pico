@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include "decimator.h"
+
 //-------------------------
 // I2s defines
 //-------------------------
@@ -34,8 +36,10 @@
     #define BPS 32 // 24 is not valid in this implementation, but INMP441 outputs 24 bits samples
 #endif //BPS
 
+// I2S capture rate. The mics run at twice the USB rate and decimator.c brings
+// it back down, so their own filter edge (~0.42 fs) moves above the USB band.
 #ifndef RATE
-    #define RATE (CFG_TUD_AUDIO_FUNC_1_SAMPLE_RATE)
+    #define RATE (CFG_TUD_AUDIO_FUNC_1_SAMPLE_RATE * DECIMATOR_FACTOR)
 #endif //RATE
 
 #ifndef LED_PIN_CLK

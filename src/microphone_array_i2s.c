@@ -436,20 +436,22 @@ STATIC void dma_irq1_handler(void) {
     dma_irq_handler(1);
 }
 
+// Gather bit `line` of each of the word's 8 nibbles into one byte, MSB first.
+static inline uint32_t gather_line_bits(uint32_t word, uint32_t line) {
+    uint32_t x = (word >> line) & 0x11111111u;
+    x = (x | (x >> 3)) & 0x03030303u;
+    x = (x | (x >> 6)) & 0x000f000fu;
+    return (x | (x >> 12)) & 0xffu;
+}
+
+// Each word holds 8 consecutive bit times of the 4 data lines (one nibble per
+// bit time, line n in bit n). Runs for every captured frame, so no bit loop.
 STATIC void deinterleave_words(uint32_t const in[4], uint32_t out[4]) {
-    memset(out, 0, sizeof(uint32_t) * 4);
-
-    for (uint32_t word_idx = 0; word_idx < 4; word_idx++) {
-        uint32_t word = in[word_idx];
-
-        for (uint32_t bit_idx = 0; bit_idx < 8; bit_idx++) {
-            uint32_t nibble = (word >> (28 - bit_idx * 4)) & 0x0f;
-
-            out[0] = (out[0] << 1) | ((nibble >> 0) & 0x01);
-            out[1] = (out[1] << 1) | ((nibble >> 1) & 0x01);
-            out[2] = (out[2] << 1) | ((nibble >> 2) & 0x01);
-            out[3] = (out[3] << 1) | ((nibble >> 3) & 0x01);
-        }
+    for (uint32_t line = 0; line < 4; line++) {
+        out[line] = (gather_line_bits(in[0], line) << 24) |
+                    (gather_line_bits(in[1], line) << 16) |
+                    (gather_line_bits(in[2], line) << 8) |
+                    gather_line_bits(in[3], line);
     }
 }
 
